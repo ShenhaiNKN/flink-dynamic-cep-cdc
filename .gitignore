@@ -1,7 +1,8 @@
 .settings
 .project
 .classpath
-flink-dynamic-cep-runtime/target/
+flink-dynamic-cep-cdc/target/
+target/
 .idea
 logs/
 *.iml
