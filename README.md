@@ -116,8 +116,8 @@ sequenceDiagram
 ```
 flink-dynamic-cep-cdc/src/main/java/org/apache/flink/cep/
 │
-├── cdc/                                    ── Business Layer (12 classes) ──
-│   ├── ResultRuleEvaluatorAndRouter.java     Job entry point
+├── ResultRuleEvaluatorAndRouter.java         Job entry point
+├── cdc/                                    ── Business Layer (11 classes) ──
 │   ├── function/
 │   │   ├── DynamicRuleEvaluator.java          Dual-stream rule evaluator
 │   │   ├── CepProcessor.java                  Per-rule NFA processor
@@ -187,7 +187,7 @@ The shaded fat JAR is produced at `flink-dynamic-cep-cdc/target/flink-dynamic-ce
 ### Submit to Flink
 
 ```bash
-flink run -c org.apache.flink.cep.cdc.ResultRuleEvaluatorAndRouter \
+flink run -c org.apache.flink.cep.ResultRuleEvaluatorAndRouter \
     flink-dynamic-cep-cdc/target/flink-dynamic-cep-cdc-*.jar \
     --application.properties /path/to/application.properties
 ```

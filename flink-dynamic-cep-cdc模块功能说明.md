@@ -126,8 +126,8 @@ sequenceDiagram
 ```
 flink-dynamic-cep-cdc/src/main/java/org/apache/flink/cep/
 │
-├── cdc/                                    【业务层】CDC 模块自有代码（12 个类）
-│   ├── ResultRuleEvaluatorAndRouter.java     主入口，编排完整数据流拓扑
+├── ResultRuleEvaluatorAndRouter.java          主入口，编排完整数据流拓扑
+├── cdc/                                    【业务层】CDC 模块自有代码（11 个类）
 │   ├── function/
 │   │   ├── DynamicRuleEvaluator.java          双流 Connect 规则评估算子
 │   │   ├── CepProcessor.java                  单规则 NFA 处理器

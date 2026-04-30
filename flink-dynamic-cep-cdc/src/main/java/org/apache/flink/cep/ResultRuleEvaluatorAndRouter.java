@@ -1,4 +1,4 @@
-package org.apache.flink.cep.cdc;
+package org.apache.flink.cep;
 
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONObject;
