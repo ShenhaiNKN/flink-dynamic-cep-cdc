@@ -82,7 +82,7 @@ sequenceDiagram
     NFA->>Engine: create NFA state machine
     Event->>Engine: NFA.process(event)
     Engine->>Engine: iterate SharedBuffer + NFAState
-    Engine->>Result: Collection&lt;Map&lt;String, List&gt;&gt;
+    Engine->>Result: Collection<Map<String, List>>
 ```
 
 | Feature | Implementation |

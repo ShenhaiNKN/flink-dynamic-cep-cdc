@@ -101,7 +101,7 @@ sequenceDiagram
     NFA->>Engine: 创建 NFA 状态机
     Event->>Engine: NFA.process(event)
     Engine->>Engine: 遍历 SharedBuffer + NFAState
-    Engine->>Result: Collection&lt;Map&lt;String, List&gt;&gt;
+    Engine->>Result: Collection<Map<String, List>>
 ```
 
 > **规则热更新**：风控平台修改 MySQL 规则 → CDC 秒级捕获 binlog → BroadcastStream 全量下发 → 动态创建/销毁 `CepProcessor`，**无需重启作业**。
