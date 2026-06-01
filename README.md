@@ -168,6 +168,236 @@ flink-dynamic-cep-cdc/src/main/java/org/apache/flink/cep/
 
 ---
 
+## MySQL Rule Table & CDC Example
+
+The rule source listens to a MySQL table through Flink CDC. The runtime code reads the following fields from the CDC `after` / `before` payload:
+
+| Field | Required | Purpose |
+|---|---:|---|
+| `rule_id` | Yes | Unique rule identifier. Used as the key in broadcast state. |
+| `rule_expression` | Yes | CEP GraphSpec JSON. It is converted by `CepJsonUtils` into a Flink CEP `Pattern`, then compiled into an NFA. |
+| `status` | Yes | `ACTIVE` loads or updates a rule. Any non-active value disables the rule. |
+
+### MySQL Schema
+
+```sql
+CREATE TABLE aviator_rules (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+
+    rule_id VARCHAR(128) NOT NULL COMMENT '业务规则ID，CDC后作为规则唯一标识',
+    rule_name VARCHAR(255) DEFAULT NULL COMMENT '规则名称',
+
+    rule_expression LONGTEXT NOT NULL COMMENT 'CEP GraphSpec JSON规则，包含nodes和edges',
+    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE' COMMENT '规则状态：ACTIVE / DISABLED',
+
+    description VARCHAR(1024) DEFAULT NULL COMMENT '规则说明',
+    version BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '规则版本号',
+    priority INT NOT NULL DEFAULT 100 COMMENT '规则优先级，当前代码暂未使用',
+
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_rule_id (rule_id),
+    KEY idx_status (status),
+    KEY idx_updated_at (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='动态CEP风控规则表';
+```
+
+### Rule Expression JSON
+
+The following example expresses a temporal rule:
+
+1. First event: `porn_score >= 0.80`
+2. Next event for the same key: `violence_score >= 0.80`
+3. The two events must occur within 10 seconds.
+
+```json
+{
+  "nodes": [
+    {
+      "name": "porn_risk",
+      "quantifier": {
+        "consumingStrategy": "STRICT",
+        "innerConsumingStrategy": "SKIP_TILL_NEXT",
+        "properties": ["SINGLE"]
+      },
+      "condition": {
+        "type": "AVIATOR",
+        "expression": "porn_score >= 0.80"
+      },
+      "times": null,
+      "untilCondition": null,
+      "window": null,
+      "afterMatchSkipStrategy": {
+        "type": "NO_SKIP",
+        "patternName": null
+      },
+      "type": "ATOMIC"
+    },
+    {
+      "name": "violence_risk",
+      "quantifier": {
+        "consumingStrategy": "STRICT",
+        "innerConsumingStrategy": "SKIP_TILL_NEXT",
+        "properties": ["SINGLE"]
+      },
+      "condition": {
+        "type": "AVIATOR",
+        "expression": "violence_score >= 0.80"
+      },
+      "times": null,
+      "untilCondition": null,
+      "window": {
+        "type": "FIRST_AND_LAST",
+        "time": {
+          "size": 10,
+          "unit": "SECONDS"
+        }
+      },
+      "afterMatchSkipStrategy": {
+        "type": "NO_SKIP",
+        "patternName": null
+      },
+      "type": "ATOMIC"
+    }
+  ],
+  "edges": [
+    {
+      "source": "porn_risk",
+      "target": "violence_risk",
+      "type": "SKIP_TILL_NEXT"
+    }
+  ]
+}
+```
+
+### Insert Example
+
+```sql
+INSERT INTO aviator_rules (
+    rule_id,
+    rule_name,
+    rule_expression,
+    status,
+    description
+) VALUES (
+    'rule-porn-then-violence',
+    '先涉黄后涉暴时序规则',
+    '{
+      "nodes": [
+        {
+          "name": "porn_risk",
+          "quantifier": {
+            "consumingStrategy": "STRICT",
+            "innerConsumingStrategy": "SKIP_TILL_NEXT",
+            "properties": ["SINGLE"]
+          },
+          "condition": {
+            "type": "AVIATOR",
+            "expression": "porn_score >= 0.80"
+          },
+          "times": null,
+          "untilCondition": null,
+          "window": null,
+          "afterMatchSkipStrategy": {
+            "type": "NO_SKIP",
+            "patternName": null
+          },
+          "type": "ATOMIC"
+        },
+        {
+          "name": "violence_risk",
+          "quantifier": {
+            "consumingStrategy": "STRICT",
+            "innerConsumingStrategy": "SKIP_TILL_NEXT",
+            "properties": ["SINGLE"]
+          },
+          "condition": {
+            "type": "AVIATOR",
+            "expression": "violence_score >= 0.80"
+          },
+          "times": null,
+          "untilCondition": null,
+          "window": {
+            "type": "FIRST_AND_LAST",
+            "time": {
+              "size": 10,
+              "unit": "SECONDS"
+            }
+          },
+          "afterMatchSkipStrategy": {
+            "type": "NO_SKIP",
+            "patternName": null
+          },
+          "type": "ATOMIC"
+        }
+      ],
+      "edges": [
+        {
+          "source": "porn_risk",
+          "target": "violence_risk",
+          "type": "SKIP_TILL_NEXT"
+        }
+      ]
+    }',
+    'ACTIVE',
+    '同一videoId下，10秒内先涉黄高分再涉暴高分则命中'
+);
+```
+
+### CDC Output Example
+
+Flink CDC emits a Debezium-style change record. `DynamicRuleEvaluator` expects the simplified JSON string shape below.
+
+Create or update an active rule:
+
+```json
+{
+  "op": "c",
+  "before": null,
+  "after": {
+    "rule_id": "rule-porn-then-violence",
+    "rule_name": "先涉黄后涉暴时序规则",
+    "rule_expression": "{\"nodes\":[{\"name\":\"porn_risk\",\"quantifier\":{\"consumingStrategy\":\"STRICT\",\"innerConsumingStrategy\":\"SKIP_TILL_NEXT\",\"properties\":[\"SINGLE\"]},\"condition\":{\"type\":\"AVIATOR\",\"expression\":\"porn_score >= 0.80\"},\"times\":null,\"untilCondition\":null,\"window\":null,\"afterMatchSkipStrategy\":{\"type\":\"NO_SKIP\",\"patternName\":null},\"type\":\"ATOMIC\"},{\"name\":\"violence_risk\",\"quantifier\":{\"consumingStrategy\":\"STRICT\",\"innerConsumingStrategy\":\"SKIP_TILL_NEXT\",\"properties\":[\"SINGLE\"]},\"condition\":{\"type\":\"AVIATOR\",\"expression\":\"violence_score >= 0.80\"},\"times\":null,\"untilCondition\":null,\"window\":{\"type\":\"FIRST_AND_LAST\",\"time\":{\"size\":10,\"unit\":\"SECONDS\"}},\"afterMatchSkipStrategy\":{\"type\":\"NO_SKIP\",\"patternName\":null},\"type\":\"ATOMIC\"}],\"edges\":[{\"source\":\"porn_risk\",\"target\":\"violence_risk\",\"type\":\"SKIP_TILL_NEXT\"}]}",
+    "status": "ACTIVE",
+    "description": "同一videoId下，10秒内先涉黄高分再涉暴高分则命中",
+    "version": 1
+  }
+}
+```
+
+Disable a rule:
+
+```json
+{
+  "op": "u",
+  "before": {
+    "rule_id": "rule-porn-then-violence",
+    "status": "ACTIVE"
+  },
+  "after": {
+    "rule_id": "rule-porn-then-violence",
+    "rule_expression": "{\"nodes\":[],\"edges\":[]}",
+    "status": "DISABLED"
+  }
+}
+```
+
+Delete a rule:
+
+```json
+{
+  "op": "d",
+  "before": {
+    "rule_id": "rule-porn-then-violence"
+  },
+  "after": null
+}
+```
+
+---
+
 ## Build &amp; Run
 
 ### Prerequisites
