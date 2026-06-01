@@ -44,10 +44,13 @@ public class AviatorConditionSpec extends ConditionSpec {
 
     @Override
     public IterativeCondition<?> toIterativeCondition(ClassLoader classLoader, Configuration globalConfiguration) throws Exception {
+        ObjectConfiguration objectConfiguration = globalConfiguration instanceof ObjectConfiguration
+                ? (ObjectConfiguration) globalConfiguration
+                : new ObjectConfiguration();
         return (IterativeCondition<?>)
                 classLoader
                         .loadClass(AviatorCondition.class.getCanonicalName())
                         .getConstructor(String.class, ObjectConfiguration.class)
-                        .newInstance(expression, (ObjectConfiguration) globalConfiguration);
+                        .newInstance(expression, objectConfiguration);
     }
 }

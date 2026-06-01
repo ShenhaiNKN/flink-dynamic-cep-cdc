@@ -1,11 +1,14 @@
 package org.apache.flink.cep.cdc.function;
 
 import org.apache.flink.api.common.state.KeyedStateStore;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.api.common.typeutils.base.StringSerializer;
 import org.apache.flink.cep.configuration.SharedBufferCacheConfig;
 import org.apache.flink.cep.dynamic.impl.json.util.CepJsonUtils;
 import org.apache.flink.cep.nfa.NFA;
 import org.apache.flink.cep.nfa.NFAState;
+import org.apache.flink.cep.nfa.NFAStateSerializer;
 import org.apache.flink.cep.nfa.aftermatch.AfterMatchSkipStrategy;
 import org.apache.flink.cep.nfa.compiler.NFACompiler;
 import org.apache.flink.cep.nfa.sharedbuffer.SharedBuffer;
@@ -36,31 +39,34 @@ public class CepProcessor implements AutoCloseable {
     private SharedBuffer<String> sharedBuffer;
     private AfterMatchSkipStrategy afterMatchSkipStrategy;
     private TimerService timerService;
+    private ValueState<NFAState> nfaState;
 
     @SuppressWarnings("unchecked")
     public CepProcessor(String ruleId, String patternJson, KeyedStateStore keyedStateStore) throws Exception {
         this.ruleId = ruleId;
 
-        // Step 1: JSON → Pattern（官方 CEP API）
+        // 步骤 1：JSON → Pattern（官方 CEP API）
         Pattern<?, ?> patternObj = CepJsonUtils.convertJSONStringToPattern(patternJson);
         Pattern<String, ?> pattern = (Pattern<String, ?>) patternObj;
 
-        // Step 2: 获取 AfterMatchSkipStrategy
+        // 步骤 2：获取 AfterMatchSkipStrategy
         this.afterMatchSkipStrategy = Optional.ofNullable(pattern.getAfterMatchSkipStrategy())
                 .orElse(AfterMatchSkipStrategy.noSkip());
 
-        // Step 3: 创建 SharedBuffer（按规则隔离 state，防止不同规则的 NFA 状态相互污染）
+        // 步骤 3：创建 SharedBuffer（按规则隔离状态，防止不同规则的 NFA 状态相互污染）
         PrefixedKeyedStateStore prefixedStore = new PrefixedKeyedStateStore(keyedStateStore, ruleId + "_");
         this.sharedBuffer = new SharedBuffer<>(prefixedStore, new StringSerializer(), new SharedBufferCacheConfig());
+        this.nfaState = prefixedStore.getState(
+                new ValueStateDescriptor<>("nfa-state", new NFAStateSerializer()));
 
-        // Step 4: 编译 NFA（官方 CEP 编译流程，等价于 CEP.pattern() 内部编译）
+        // 步骤 4：编译 NFA（官方 CEP 编译流程，等价于 CEP.pattern() 内部编译）
         NFACompiler.NFAFactory<String> nfaFactory = NFACompiler.compileFactory(pattern, false);
         this.nfa = nfaFactory.createNFA();
         // NFA.open(RuntimeContext, Configuration) 由 CepOperator 调用，用于注册序列化器和 UserCodeClassLoader。
         // 此处在 KeyedBroadcastProcessFunction 中独立使用 NFA，无 CepOperator 上下文，
         // 且所有 Condition 均由 AviatorCondition 外部引擎评估，不依赖 Flink 内部序列化机制，跳过 open() 无副作用。
 
-        // Step 5: 创建 CEP TimerService（单事件匹配仅需 currentProcessingTime）
+        // 步骤 5：创建 CEP TimerService（当前场景仅需 currentProcessingTime）
         this.timerService = new SimpleCepTimerService();
     }
 
@@ -78,23 +84,23 @@ public class CepProcessor implements AutoCloseable {
      * </ol>
      */
     public boolean process(String event) throws Exception {
-        // 每次事件使用新的 NFAState（单事件匹配场景）
-        NFAState nfaState = nfa.createInitialNFAState();
+        NFAState currentNfaState = nfaState.value();
+        if (currentNfaState == null) {
+            currentNfaState = nfa.createInitialNFAState();
+        }
 
         try (SharedBufferAccessor<String> accessor = sharedBuffer.getAccessor()) {
             // 核心调用：将事件送入 NFA 状态机进行模式匹配
             // 此调用完全等价于 Flink CEP 内部的 CepOperator.processEvent() 逻辑
             Collection<Map<String, List<String>>> matches = nfa.process(
                     accessor,
-                    nfaState,
+                    currentNfaState,
                     event,
                     System.currentTimeMillis(),
                     afterMatchSkipStrategy,
                     timerService);
+            nfaState.update(currentNfaState);
             return !matches.isEmpty();
-        } finally {
-            // 清理 SharedBuffer 中残留的匹配事件，防止状态膨胀
-            sharedBuffer.clear();
         }
     }
 

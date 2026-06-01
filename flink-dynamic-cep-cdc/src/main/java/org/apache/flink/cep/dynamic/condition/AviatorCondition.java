@@ -18,6 +18,8 @@
 
 package org.apache.flink.cep.dynamic.condition;
 
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
 import com.googlecode.aviator.AviatorEvaluator;
 import com.googlecode.aviator.Expression;
 import com.googlecode.aviator.runtime.function.AbstractFunction;
@@ -129,6 +131,13 @@ public class AviatorCondition<T> extends SimpleCondition<T> {
             throws NoSuchFieldException, IllegalAccessException {
         if (propertyBean instanceof Row) {
             return ((Row) propertyBean).getField(variableName);
+        } else if (propertyBean instanceof String) {
+            String json = (String) propertyBean;
+            if ("event".equals(variableName)) {
+                return json;
+            }
+            JSONObject jsonObject = JSON.parseObject(json);
+            return jsonObject.get(variableName);
         } else {
             Field field = propertyBean.getClass().getDeclaredField(variableName);
             field.setAccessible(true);

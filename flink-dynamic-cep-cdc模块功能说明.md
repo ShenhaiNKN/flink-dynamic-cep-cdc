@@ -194,7 +194,233 @@ flink-dynamic-cep-cdc/src/main/java/org/apache/flink/cep/
 
 ---
 
-## 6. 关键技术特性总结
+## 6. 规则表与 CDC 数据格式
+
+规则流通过 Flink CDC 监听 MySQL 规则表。当前运行时代码会从 CDC 的 `after` / `before` 字段中读取以下核心字段：
+
+| 字段 | 是否必需 | 说明 |
+|---|:---:|---|
+| `rule_id` | 是 | 规则唯一标识，用作广播状态中的规则 Key |
+| `rule_expression` | 是 | CEP GraphSpec JSON，经过 `CepJsonUtils` 转成 Flink CEP `Pattern`，再编译为 NFA |
+| `status` | 是 | `ACTIVE` 表示加载或更新规则；非 ACTIVE 状态表示停用规则 |
+
+### 6.1 MySQL 表结构
+
+```sql
+CREATE TABLE aviator_rules (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+
+    rule_id VARCHAR(128) NOT NULL COMMENT '业务规则ID，CDC后作为规则唯一标识',
+    rule_name VARCHAR(255) DEFAULT NULL COMMENT '规则名称',
+
+    rule_expression LONGTEXT NOT NULL COMMENT 'CEP GraphSpec JSON规则，包含nodes和edges',
+    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE' COMMENT '规则状态：ACTIVE / DISABLED',
+
+    description VARCHAR(1024) DEFAULT NULL COMMENT '规则说明',
+    version BIGINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '规则版本号',
+    priority INT NOT NULL DEFAULT 100 COMMENT '规则优先级，当前代码暂未使用',
+
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_rule_id (rule_id),
+    KEY idx_status (status),
+    KEY idx_updated_at (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='动态CEP风控规则表';
+```
+
+### 6.2 时序规则 JSON 示例
+
+下面示例表达一条时序规则：同一个 `videoId` 下，先出现 `porn_score >= 0.80` 的事件，再出现 `violence_score >= 0.80` 的事件，且两个事件需要在 10 秒内发生。
+
+```json
+{
+  "nodes": [
+    {
+      "name": "porn_risk",
+      "quantifier": {
+        "consumingStrategy": "STRICT",
+        "innerConsumingStrategy": "SKIP_TILL_NEXT",
+        "properties": ["SINGLE"]
+      },
+      "condition": {
+        "type": "AVIATOR",
+        "expression": "porn_score >= 0.80"
+      },
+      "times": null,
+      "untilCondition": null,
+      "window": null,
+      "afterMatchSkipStrategy": {
+        "type": "NO_SKIP",
+        "patternName": null
+      },
+      "type": "ATOMIC"
+    },
+    {
+      "name": "violence_risk",
+      "quantifier": {
+        "consumingStrategy": "STRICT",
+        "innerConsumingStrategy": "SKIP_TILL_NEXT",
+        "properties": ["SINGLE"]
+      },
+      "condition": {
+        "type": "AVIATOR",
+        "expression": "violence_score >= 0.80"
+      },
+      "times": null,
+      "untilCondition": null,
+      "window": {
+        "type": "FIRST_AND_LAST",
+        "time": {
+          "size": 10,
+          "unit": "SECONDS"
+        }
+      },
+      "afterMatchSkipStrategy": {
+        "type": "NO_SKIP",
+        "patternName": null
+      },
+      "type": "ATOMIC"
+    }
+  ],
+  "edges": [
+    {
+      "source": "porn_risk",
+      "target": "violence_risk",
+      "type": "SKIP_TILL_NEXT"
+    }
+  ]
+}
+```
+
+### 6.3 写入规则示例
+
+```sql
+INSERT INTO aviator_rules (
+    rule_id,
+    rule_name,
+    rule_expression,
+    status,
+    description
+) VALUES (
+    'rule-porn-then-violence',
+    '先涉黄后涉暴时序规则',
+    '{
+      "nodes": [
+        {
+          "name": "porn_risk",
+          "quantifier": {
+            "consumingStrategy": "STRICT",
+            "innerConsumingStrategy": "SKIP_TILL_NEXT",
+            "properties": ["SINGLE"]
+          },
+          "condition": {
+            "type": "AVIATOR",
+            "expression": "porn_score >= 0.80"
+          },
+          "times": null,
+          "untilCondition": null,
+          "window": null,
+          "afterMatchSkipStrategy": {
+            "type": "NO_SKIP",
+            "patternName": null
+          },
+          "type": "ATOMIC"
+        },
+        {
+          "name": "violence_risk",
+          "quantifier": {
+            "consumingStrategy": "STRICT",
+            "innerConsumingStrategy": "SKIP_TILL_NEXT",
+            "properties": ["SINGLE"]
+          },
+          "condition": {
+            "type": "AVIATOR",
+            "expression": "violence_score >= 0.80"
+          },
+          "times": null,
+          "untilCondition": null,
+          "window": {
+            "type": "FIRST_AND_LAST",
+            "time": {
+              "size": 10,
+              "unit": "SECONDS"
+            }
+          },
+          "afterMatchSkipStrategy": {
+            "type": "NO_SKIP",
+            "patternName": null
+          },
+          "type": "ATOMIC"
+        }
+      ],
+      "edges": [
+        {
+          "source": "porn_risk",
+          "target": "violence_risk",
+          "type": "SKIP_TILL_NEXT"
+        }
+      ]
+    }',
+    'ACTIVE',
+    '同一videoId下，10秒内先涉黄高分再涉暴高分则命中'
+);
+```
+
+### 6.4 CDC 输出数据示例
+
+Flink CDC 输出的是 Debezium 风格变更记录。当前 `DynamicRuleEvaluator` 期望收到的简化 JSON 字符串结构如下。
+
+新增或更新启用规则：
+
+```json
+{
+  "op": "c",
+  "before": null,
+  "after": {
+    "rule_id": "rule-porn-then-violence",
+    "rule_name": "先涉黄后涉暴时序规则",
+    "rule_expression": "{\"nodes\":[{\"name\":\"porn_risk\",\"quantifier\":{\"consumingStrategy\":\"STRICT\",\"innerConsumingStrategy\":\"SKIP_TILL_NEXT\",\"properties\":[\"SINGLE\"]},\"condition\":{\"type\":\"AVIATOR\",\"expression\":\"porn_score >= 0.80\"},\"times\":null,\"untilCondition\":null,\"window\":null,\"afterMatchSkipStrategy\":{\"type\":\"NO_SKIP\",\"patternName\":null},\"type\":\"ATOMIC\"},{\"name\":\"violence_risk\",\"quantifier\":{\"consumingStrategy\":\"STRICT\",\"innerConsumingStrategy\":\"SKIP_TILL_NEXT\",\"properties\":[\"SINGLE\"]},\"condition\":{\"type\":\"AVIATOR\",\"expression\":\"violence_score >= 0.80\"},\"times\":null,\"untilCondition\":null,\"window\":{\"type\":\"FIRST_AND_LAST\",\"time\":{\"size\":10,\"unit\":\"SECONDS\"}},\"afterMatchSkipStrategy\":{\"type\":\"NO_SKIP\",\"patternName\":null},\"type\":\"ATOMIC\"}],\"edges\":[{\"source\":\"porn_risk\",\"target\":\"violence_risk\",\"type\":\"SKIP_TILL_NEXT\"}]}",
+    "status": "ACTIVE",
+    "description": "同一videoId下，10秒内先涉黄高分再涉暴高分则命中",
+    "version": 1
+  }
+}
+```
+
+停用规则：
+
+```json
+{
+  "op": "u",
+  "before": {
+    "rule_id": "rule-porn-then-violence",
+    "status": "ACTIVE"
+  },
+  "after": {
+    "rule_id": "rule-porn-then-violence",
+    "rule_expression": "{\"nodes\":[],\"edges\":[]}",
+    "status": "DISABLED"
+  }
+}
+```
+
+删除规则：
+
+```json
+{
+  "op": "d",
+  "before": {
+    "rule_id": "rule-porn-then-violence"
+  },
+  "after": null
+}
+```
+
+---
+
+## 7. 关键技术特性总结
 
 | 类别 | 特性 | 技术实现 | 业务价值 |
 |:---:|---|---|---|
